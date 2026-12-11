@@ -1,0 +1,5 @@
+G='/mnt/Games/SteamLibrary/steamapps/common/Rain World'
+M="$G/RainWorld_Data/Managed"
+B="$G/BepInEx"
+export MONO_PATH="$B/core"
+inspect(){ mono dev/Inspect.exe "$M/Assembly-CSharp.dll" "$@"; }

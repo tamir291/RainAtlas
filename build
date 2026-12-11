@@ -1,0 +1,6 @@
+#!/bin/bash
+set -e
+source ./env
+refs=()
+for f in "$M"/UnityEngine{,.CoreModule,.IMGUIModule,.InputLegacyModule,.TextRenderingModule,.JSONSerializeModule}.dll "$B"/{core/BepInEx,plugins/HOOKS-Assembly-CSharp,utils/PUBLIC-Assembly-CSharp}.dll; do refs+=("-r:$f"); done
+mcs -nostdlib -noconfig -r:"$M/mscorlib.dll" -r:"$M/System.dll" -r:"$M/System.Core.dll" -target:library -out:RainAtlas.dll "${refs[@]}" Atlas.cs Saves.cs
