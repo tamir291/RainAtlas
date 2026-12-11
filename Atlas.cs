@@ -5,7 +5,7 @@ using System.Collections.Generic;
 using UnityEngine;
 using BepInEx;
 
-[BepInPlugin("local.rainatlas","Rain Atlas","1.0.0")]
+[BepInPlugin("local.rainatlas","Rain Atlas","1.1.0")]
 public partial class Atlas : BaseUnityPlugin {
  class Cell {
   public string id,spawns="";
@@ -29,6 +29,26 @@ public partial class Atlas : BaseUnityPlugin {
  static Vector2 V(float x,float y){return new Vector2(x,y);}
  static Color C(int r,int g,int b,int a=255){return new Color32((byte)r,(byte)g,(byte)b,(byte)a);}
  void Note(string s){notice=s;until=Time.realtimeSinceStartup+4;Logger.LogInfo(s);}
+ readonly Dictionary<KeyCode,KeyCode> keys=new Dictionary<KeyCode,KeyCode>();
+ int width,height;
+ Color marker,gateColor,shelterColor,pathColor;
+ string help,miniHelp,returnHelp,saveHelp;
+ bool Pressed(KeyCode code){return Input.GetKeyDown(keys[code]);}
+ void Awake(){
+  foreach(var code in new[]{KeyCode.F5,KeyCode.F6,KeyCode.F9,KeyCode.M,KeyCode.L,KeyCode.C,KeyCode.Space,KeyCode.PageDown,KeyCode.PageUp,KeyCode.Escape})
+   keys[code]=Config.Bind("Keys",code.ToString(),code,"Replace the default key").Value;
+  width=Mathf.Clamp(Config.Bind("Map","Width",274,"Minimap width").Value,160,900);
+  height=Mathf.Clamp(Config.Bind("Map","Height",188,"Minimap height").Value,100,700);
+  gateColor=Config.Bind("Map","Gate",C(238,152,98),"Gate marker").Value;
+  shelterColor=Config.Bind("Map","Shelter",C(255,215,95),"Shelter marker").Value;
+  pathColor=Config.Bind("Map","Paths",C(160,206,214,180),"Connections").Value;
+  miniHelp="     "+keys[KeyCode.M]+"  Atlas";
+  returnHelp="Select a room     "+keys[KeyCode.Space]+"  Return to player";
+  saveHelp="\n"+keys[KeyCode.F5]+"  Quick save     "+keys[KeyCode.F9]+"  Quick load     "+keys[KeyCode.F6]+"  Minimap";
+  help="     "+keys[KeyCode.M]+"  Close     Wheel  Zoom     Drag  Pan     "+keys[KeyCode.Space]+"  Center     "+
+       keys[KeyCode.L]+"  Labels     "+keys[KeyCode.C]+"  Paths     "+keys[KeyCode.PageUp]+" / "+keys[KeyCode.PageDown]+"  Region";
+  marker=Config.Bind("Map","Player",C(89,255,196),"Player marker").Value;
+ }
  void OnEnable(){
   data=Path.Combine(Path.GetDirectoryName(Info.Location),"AtlasData");
   On.RainWorldGame.Update+=Tick;
@@ -84,10 +104,58 @@ public partial class Atlas : BaseUnityPlugin {
   c.texture.filterMode=FilterMode.Point;
   c.texture.SetPixels32(pixels);c.texture.Apply(false,true);
  }
+ class RegionMap {
+  public string name;
+  public Dictionary<string,Cell> cells=new Dictionary<string,Cell>(StringComparer.OrdinalIgnoreCase);
+  public List<Edge> paths=new List<Edge>();
+  public void Release(){
+   foreach(var cell in cells.Values)if(cell.texture)UnityEngine.Object.Destroy(cell.texture);
+  }
+ }
+ readonly List<RegionMap> cache=new List<RegionMap>();
+ float retryAt;
  void Load(string r){
-  foreach(var c in rooms.Values)if(c.texture)Destroy(c.texture);
-  rooms.Clear();edges.Clear();bounds.Clear();dens.Clear();region=r;selected=null;
-  Metadata(cat);
+  var map=cache.Find(item=>item.name==r);
+  if(map==null){
+   map=new RegionMap{name=r};
+   var previousRooms=rooms;
+   var previousEdges=edges;
+   string previousRegion=region;
+   rooms=map.cells;
+   edges=map.paths;
+   region=r;
+   try{
+    ReadMap(r);
+    if(rooms.Count==0)throw new IOException("Empty map "+r);
+   }catch{
+    map.Release();
+    rooms=previousRooms;
+    edges=previousEdges;
+    region=previousRegion;
+    throw;
+   }
+  }else cache.Remove(map);
+  cache.Add(map);
+  if(cache.Count>3){
+   int oldest=cache[0].name==home?1:0;
+   cache[oldest].Release();
+   cache.RemoveAt(oldest);
+  }
+  region=r;
+  rooms=map.cells;
+  edges=map.paths;
+  selected=null;
+ }
+ void ReadMap(string r){
+  bounds.Clear();
+  dens.Clear();
+  try{Metadata(cat);}catch(Exception e){Logger.LogWarning(e.Message);bounds.Clear();dens.Clear();}
+  var shelters=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+  var worldPath=AssetManager.ResolveFilePath("world/"+r+"/world_"+r+".txt");
+  if(File.Exists(worldPath))foreach(var line in File.ReadLines(worldPath)){
+   var fields=line.Split(':');
+   if(fields.Length>=3&&(fields[2].Trim().StartsWith("SHELTER")||fields[2].Trim().StartsWith("ANCIENTSHELTER")))shelters.Add(fields[0].Trim());
+  }
   string prefix="world/"+r+"/map_"+r;
   string path=AssetManager.ResolveFilePath(prefix+"-"+cat+".txt");
   if(!File.Exists(path))path=AssetManager.ResolveFilePath(prefix+".txt");
@@ -99,7 +167,11 @@ public partial class Atlas : BaseUnityPlugin {
    if(f.Length<4)continue;
    string id=p[0].Trim();
    try{
-    var c=new Cell{id=id,gate=id.StartsWith("GATE_"),shelter=System.Text.RegularExpressions.Regex.IsMatch(id,@"_S\d"),size=V(48,35),pos=V(N(f[2]),-N(f[3]))/2-V(24,17.5f)};
+    var c=new Cell{id=id,gate=id.StartsWith("GATE_"),shelter=shelters.Contains(id),size=V(48,35),pos=V(N(f[2]),-N(f[3]))/2-V(24,17.5f)};
+    if(game.world.region.name==r){
+     var actual=game.world.GetAbstractRoom(id);
+     if(actual!=null){c.shelter=actual.shelter;c.gate=actual.gate;}
+    }
     if(dens.ContainsKey(id))c.spawns=dens[id];
     rooms[id]=c;
     Terrain(c);
@@ -116,12 +188,14 @@ public partial class Atlas : BaseUnityPlugin {
  bool away;
  string home;
  void Browse(int direction){
+  if(direction==0){Load(home);away=false;center=player;return;}
+  if(!Directory.Exists(data))return;
   var names=new List<string>();
   foreach(var file in Directory.GetFiles(data,cat+"-*.txt"))
    names.Add(Path.GetFileNameWithoutExtension(file).Substring(cat.Length+1));
   names.Sort();
   if(names.Count==0)return;
-  string target=direction==0?home:names[(names.IndexOf(region)+direction+names.Count)%names.Count];
+  string target=names[(names.IndexOf(region)+direction+names.Count)%names.Count];
   try{
    Load(target);
    if(rooms.Count==0)throw new IOException();
@@ -131,40 +205,52 @@ public partial class Atlas : BaseUnityPlugin {
    foreach(var c in rooms.Values){min=Vector2.Min(min,c.pos);max=Vector2.Max(max,c.pos+c.size);}
    center=(min+max)/2;
    zoom=Mathf.Clamp(Mathf.Min(Screen.width/(max.x-min.x),(Screen.height-120)/(max.y-min.y)),.1f,2);
-  }catch(Exception){Load(home);away=false;center=player;Note("Region unavailable");}
+  }catch(Exception e){Logger.LogWarning(e.Message);Note("Region unavailable");}
  }
  void Tick(On.RainWorldGame.orig_Update orig,RainWorldGame g){
-  if(g!=game){game=g;current=null;region=null;full=false;away=false;}
+  if(g!=game){
+   foreach(var map in cache)map.Release();
+   cache.Clear();
+   retryAt=0;
+   game=g;current=null;region=null;full=false;away=false;}
+  bool paused=g.paused;
+  if(full)g.paused=true;
+  try{orig(g);}finally{if(full)g.paused=paused;}
   if(full)return;
-  orig(g);
   if(!g.IsStorySession||g.Players.Count==0)return;
   var p=g.Players[0].realizedCreature as Player;
-  if(p==null||p.room==null||p.room.world.region==null)return;
+  if(p==null||p.room==null)return;
   try{
+   RestorePlayer(g,p);
+   if(p.room.world.region==null||Time.realtimeSinceStartup<retryAt)return;
    cat=g.StoryCharacter.value.ToLowerInvariant();
    string r=p.room.world.region.name;
    home=r;if(region!=r)Load(r);
    if(rooms.TryGetValue(p.room.abstractRoom.name,out current))
     player=current.pos+V(p.mainBodyChunk.pos.x/20,current.size.y-p.mainBodyChunk.pos.y/20);
-   RestorePlayer(g,p);
-  }catch(Exception e){Logger.LogError(e);current=null;}
+
+  }catch(Exception e){Logger.LogWarning(e.Message);current=null;retryAt=Time.realtimeSinceStartup+5;}
  }
  void Update(){
+  if(pending!=null&&Time.realtimeSinceStartup>=deadline){
+   ResetLoad();
+   Note("Quick load timed out");
+  }
   if(game==null||game.manager.currentMainLoop!=game){full=false;current=null;return;}
-  if(Input.GetKeyDown(KeyCode.F9))QuickLoad();
-  if(Input.GetKeyDown(KeyCode.F5))QuickSave();
+  if(Pressed(KeyCode.F9))QuickLoad();
+  if(Pressed(KeyCode.F5))QuickSave();
   if(current==null)return;
-  if(Input.GetKeyDown(KeyCode.F6))mini=!mini;
-  if(Input.GetKeyDown(KeyCode.M)||full&&Input.GetKeyDown(KeyCode.Escape)){
-   if(away){Browse(0);zoom=1;}
+  if(Pressed(KeyCode.F6))mini=!mini;
+  if(Pressed(KeyCode.M)||full&&Pressed(KeyCode.Escape)){
+   if(away){Browse(0);zoom=1;if(away)return;}
    full=!full;center=player;selected=null;Cursor.visible=full;
   }
   if(full){
-   if(Input.GetKeyDown(KeyCode.Space)){if(away)Browse(0);center=player;zoom=1;}
-   if(Input.GetKeyDown(KeyCode.PageDown))Browse(1);
-   if(Input.GetKeyDown(KeyCode.PageUp))Browse(-1);
-   if(Input.GetKeyDown(KeyCode.L))labels=!labels;
-   if(Input.GetKeyDown(KeyCode.C))links=!links;
+   if(Pressed(KeyCode.Space)){if(away)Browse(0);center=player;zoom=1;}
+   if(Pressed(KeyCode.PageDown))Browse(1);
+   if(Pressed(KeyCode.PageUp))Browse(-1);
+   if(Pressed(KeyCode.L))labels=!labels;
+   if(Pressed(KeyCode.C))links=!links;
    Cursor.visible=true;
   }
  }
@@ -193,7 +279,7 @@ public partial class Atlas : BaseUnityPlugin {
  }
  void OnGUI(){
   if(current!=null&&(full||mini)){
-   Rect rect=full?new Rect(0,0,Screen.width,Screen.height):new Rect(Screen.width-294,20,274,188);
+   Rect rect=full?new Rect(0,0,Screen.width,Screen.height):new Rect(Screen.width-width-20,20,width,height);
    GUI.BeginGroup(rect);
    try{Draw(rect.size);}finally{GUI.EndGroup();}
   }
@@ -217,7 +303,7 @@ public partial class Atlas : BaseUnityPlugin {
   if(links)foreach(var edge in edges){
    var a=edge.x*z+offset;var b=edge.y*z+offset;
    if(Mathf.Max(a.x,b.x)<0||Mathf.Min(a.x,b.x)>size.x||Mathf.Max(a.y,b.y)<0||Mathf.Min(a.y,b.y)>size.y)continue;
-   Line(a,b,C(160,206,214,180),size);
+   Line(a,b,pathColor,size);
   }
   Cell hover=null;
   foreach(var c in rooms.Values){
@@ -225,7 +311,7 @@ public partial class Atlas : BaseUnityPlugin {
    if(!panel.Overlaps(r))continue;
    bool over=full&&r.Contains(e.mousePosition);
    if(over){hover=c;if(e.type==EventType.MouseDown&&e.button==0)selected=c.id;}
-   Color tint=c==current?C(91,255,209):over||selected==c.id?Color.white:c.gate?C(238,152,98):c.shelter?C(255,215,95):C(86,131,150);
+   Color tint=c==current?C(91,255,209):over||selected==c.id?Color.white:c.gate?gateColor:c.shelter?shelterColor:C(86,131,150);
    Box(new Rect(r.x-1,r.y-1,r.width+2,r.height+2),tint);
    if(c.texture)GUI.DrawTexture(r,c.texture);
    if(c.gate||c.shelter)Box(new Rect(r.center-V(3,3),V(6,6)),tint);
@@ -236,14 +322,14 @@ public partial class Atlas : BaseUnityPlugin {
   if(!away){
   Vector2 dot=offset+player*z;
   Box(new Rect(dot-V(6,6),V(12,12)),Color.black);
-  Box(new Rect(dot-V(4,4),V(8,8)),C(89,255,196));
+  Box(new Rect(dot-V(4,4),V(8,8)),marker);
   }
   Box(new Rect(0,0,size.x,28),C(12,25,37));
-  GUI.Label(new Rect(10,3,size.x-10,24),region+"   /   "+(away?"Overview":current.id)+(full?"      M  Close     Wheel  Zoom     Drag  Pan     Space  Center     L  Labels     C  Paths     PgUp / PgDn  Region":"     M  Atlas"));
+  GUI.Label(new Rect(10,3,size.x-10,24),region+"   /   "+(away?"Overview":current.id)+(full?help:miniHelp));
   if(full){
    Cell c=hover??(selected==null?(away?null:current):rooms[selected]);
    Box(new Rect(0,size.y-65,size.x,65),C(12,25,37));
-   GUI.Label(new Rect(12,size.y-62,size.x-24,60),c==null?"Select a room     Space  Return to player":c.id+(c.shelter?"   Shelter":c.gate?"   Gate":"")+"    |    "+(c.spawns==""?"No spawn data":c.spawns)+"\nF5  Quick save     F9  Quick load     F6  Minimap");
+   GUI.Label(new Rect(12,size.y-62,size.x-24,60),c==null?returnHelp:c.id+(c.shelter?"   Shelter":c.gate?"   Gate":"")+"    |    "+(c.spawns==""?"No spawn data":c.spawns)+saveHelp);
   }
  }
 }
