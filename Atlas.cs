@@ -5,7 +5,7 @@ using System.Collections.Generic;
 using UnityEngine;
 using BepInEx;
 
-[BepInPlugin("local.rainatlas","Rain Atlas","1.1.0")]
+[BepInPlugin("local.rainatlas","Rain Atlas","1.2.0")]
 public partial class Atlas : BaseUnityPlugin {
  class Cell {
   public string id,spawns="";
@@ -32,20 +32,18 @@ public partial class Atlas : BaseUnityPlugin {
  readonly Dictionary<KeyCode,KeyCode> keys=new Dictionary<KeyCode,KeyCode>();
  int width,height;
  Color marker,gateColor,shelterColor,pathColor;
- string help,miniHelp,returnHelp,saveHelp;
+ string help,returnHelp,saveHelp;
  bool Pressed(KeyCode code){return Input.GetKeyDown(keys[code]);}
  void Awake(){
-  foreach(var code in new[]{KeyCode.F5,KeyCode.F6,KeyCode.F9,KeyCode.M,KeyCode.L,KeyCode.C,KeyCode.Space,KeyCode.PageDown,KeyCode.PageUp,KeyCode.Escape})
+  foreach(var code in new[]{KeyCode.F7,KeyCode.F5,KeyCode.F6,KeyCode.F9,KeyCode.M,KeyCode.L,KeyCode.C,KeyCode.Space,KeyCode.PageDown,KeyCode.PageUp,KeyCode.Escape})
    keys[code]=Config.Bind("Keys",code.ToString(),code,"Replace the default key").Value;
-  width=Mathf.Clamp(Config.Bind("Map","Width",274,"Minimap width").Value,160,900);
-  height=Mathf.Clamp(Config.Bind("Map","Height",188,"Minimap height").Value,100,700);
+  BindLayout();
   gateColor=Config.Bind("Map","Gate",C(238,152,98),"Gate marker").Value;
   shelterColor=Config.Bind("Map","Shelter",C(255,215,95),"Shelter marker").Value;
   pathColor=Config.Bind("Map","Paths",C(160,206,214,180),"Connections").Value;
-  miniHelp="     "+keys[KeyCode.M]+"  Atlas";
   returnHelp="Select a room     "+keys[KeyCode.Space]+"  Return to player";
   saveHelp="\n"+keys[KeyCode.F5]+"  Quick save     "+keys[KeyCode.F9]+"  Quick load     "+keys[KeyCode.F6]+"  Minimap";
-  help="     "+keys[KeyCode.M]+"  Close     Wheel  Zoom     Drag  Pan     "+keys[KeyCode.Space]+"  Center     "+
+  help="     "+keys[KeyCode.M]+"  Close     Wheel  Zoom     Shift+Wheel  Opacity     Drag  Pan     "+keys[KeyCode.Space]+"  Center     "+
        keys[KeyCode.L]+"  Labels     "+keys[KeyCode.C]+"  Paths     "+keys[KeyCode.PageUp]+" / "+keys[KeyCode.PageDown]+"  Region";
   marker=Config.Bind("Map","Player",C(89,255,196),"Player marker").Value;
  }
@@ -97,8 +95,8 @@ public partial class Atlas : BaseUnityPlugin {
   var pixels=new Color32[w*h];
   for(int x=0;x<w;x++)for(int y=0;y<h;y++){
    string t=tiles[x*h+y];
-   pixels[(h-1-y)*w+x]=t.StartsWith("1")?C(22,39,51):
-    t.Contains(",4")?C(255,215,97):t.StartsWith("3")||t.Contains(",1")||t.Contains(",2")?C(146,211,196):C(65,110,123);
+   pixels[(h-1-y)*w+x]=t.StartsWith("1")?C(14,24,28,185):
+    t.Contains(",4")?C(255,215,97):t.StartsWith("3")||t.Contains(",1")||t.Contains(",2")?C(216,222,189):C(105,144,141);
   }
   c.texture=new Texture2D(w,h,TextureFormat.RGBA32,false);
   c.texture.filterMode=FilterMode.Point;
@@ -177,6 +175,7 @@ public partial class Atlas : BaseUnityPlugin {
     Terrain(c);
    }catch(Exception e){Logger.LogWarning(id+" "+e.Message);}
   }
+  SeparateRooms();
   foreach(var line in lines)if(line.StartsWith("Connection:")){
    var p=line.Substring(11).Trim().Split(',');
    Cell a,b;
@@ -214,9 +213,10 @@ public partial class Atlas : BaseUnityPlugin {
    retryAt=0;
    game=g;current=null;region=null;full=false;away=false;}
   bool paused=g.paused;
-  if(full)g.paused=true;
-  try{orig(g);}finally{if(full)g.paused=paused;}
-  if(full)return;
+  bool freeze=full||editing;
+  if(freeze)g.paused=true;
+  try{orig(g);}finally{if(freeze)g.paused=paused;}
+  if(freeze)return;
   if(!g.IsStorySession||g.Players.Count==0)return;
   var p=g.Players[0].realizedCreature as Player;
   if(p==null||p.room==null)return;
@@ -231,18 +231,41 @@ public partial class Atlas : BaseUnityPlugin {
 
   }catch(Exception e){Logger.LogWarning(e.Message);current=null;retryAt=Time.realtimeSinceStartup+5;}
  }
+ // The shipped game keeps this latch private despite the public build reference.
+ static readonly System.Reflection.FieldInfo pauseLatch=typeof(RainWorldGame).GetField(
+  "lastPauseButton",System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.Public|System.Reflection.BindingFlags.NonPublic);
+ void ConsumeEscape(){
+  if(pauseLatch!=null&&Input.GetKey(KeyCode.Escape))pauseLatch.SetValue(game,true);
+ }
  void Update(){
   if(pending!=null&&Time.realtimeSinceStartup>=deadline){
    ResetLoad();
    Note("Quick load timed out");
   }
-  if(game==null||game.manager.currentMainLoop!=game){full=false;current=null;return;}
+  if(game==null||game.manager.currentMainLoop!=game){editing=false;full=false;current=null;return;}
+  if(current!=null&&Pressed(KeyCode.F7)){
+   if(editing)FinishEdit(true);
+   else{
+    if(away)Browse(0);
+    full=false;
+    editing=true;
+    Cursor.visible=true;
+   }
+   return;
+  }
+  if(editing){
+   Cursor.visible=true;
+   if(Pressed(KeyCode.Escape)){ConsumeEscape();FinishEdit(false);}
+   else if(Input.GetKeyDown(KeyCode.Return))FinishEdit(true);
+   return;
+  }
   if(Pressed(KeyCode.F9))QuickLoad();
   if(Pressed(KeyCode.F5))QuickSave();
   if(current==null)return;
   if(Pressed(KeyCode.F6))mini=!mini;
   if(Pressed(KeyCode.M)||full&&Pressed(KeyCode.Escape)){
    if(away){Browse(0);zoom=1;if(away)return;}
+   if(full&&Pressed(KeyCode.Escape))ConsumeEscape();
    full=!full;center=player;selected=null;Cursor.visible=full;
   }
   if(full){
@@ -276,60 +299,5 @@ public partial class Atlas : BaseUnityPlugin {
   var d=b-a;var old=GUI.matrix;
   GUIUtility.RotateAroundPivot(Mathf.Atan2(d.y,d.x)*Mathf.Rad2Deg,a);
   Box(new Rect(a.x,a.y,d.magnitude,1.6f),color);GUI.matrix=old;
- }
- void OnGUI(){
-  if(current!=null&&(full||mini)){
-   Rect rect=full?new Rect(0,0,Screen.width,Screen.height):new Rect(Screen.width-width-20,20,width,height);
-   GUI.BeginGroup(rect);
-   try{Draw(rect.size);}finally{GUI.EndGroup();}
-  }
-  if(Time.realtimeSinceStartup<until&&notice!=null)GUI.Box(new Rect(Screen.width/2-210,70,420,32),notice);
- }
- void Draw(Vector2 size){
-  Rect panel=new Rect(Vector2.zero,size);
-  var e=Event.current;
-  Vector2 half=size/2;
-  if(full){
-   if(e.type==EventType.ScrollWheel){
-    float before=zoom;zoom=Mathf.Clamp(zoom*Mathf.Pow(1.13f,-e.delta.y),.1f,14);
-    center+=(e.mousePosition-half)*(1/before-1/zoom);e.Use();
-   }
-   if(e.type==EventType.MouseDrag&&e.button==0){center-=e.delta/zoom;e.Use();}
-   if(e.type==EventType.MouseDown&&e.button==1)selected=null;
-  }
-  float z=full?zoom:1.55f;
-  Vector2 offset=half-(full?center:player)*z;
-  Box(panel,C(6,13,22,full?250:218));
-  if(links)foreach(var edge in edges){
-   var a=edge.x*z+offset;var b=edge.y*z+offset;
-   if(Mathf.Max(a.x,b.x)<0||Mathf.Min(a.x,b.x)>size.x||Mathf.Max(a.y,b.y)<0||Mathf.Min(a.y,b.y)>size.y)continue;
-   Line(a,b,pathColor,size);
-  }
-  Cell hover=null;
-  foreach(var c in rooms.Values){
-   var r=new Rect(offset+c.pos*z,c.size*z);
-   if(!panel.Overlaps(r))continue;
-   bool over=full&&r.Contains(e.mousePosition);
-   if(over){hover=c;if(e.type==EventType.MouseDown&&e.button==0)selected=c.id;}
-   Color tint=c==current?C(91,255,209):over||selected==c.id?Color.white:c.gate?gateColor:c.shelter?shelterColor:C(86,131,150);
-   Box(new Rect(r.x-1,r.y-1,r.width+2,r.height+2),tint);
-   if(c.texture)GUI.DrawTexture(r,c.texture);
-   if(c.gate||c.shelter)Box(new Rect(r.center-V(3,3),V(6,6)),tint);
-   if(full&&labels&&(z>=1||c.gate||c.shelter||c==current)){
-    GUI.color=tint;GUI.Label(new Rect(r.x,r.y-19,150,22),c.id);GUI.color=Color.white;
-   }
-  }
-  if(!away){
-  Vector2 dot=offset+player*z;
-  Box(new Rect(dot-V(6,6),V(12,12)),Color.black);
-  Box(new Rect(dot-V(4,4),V(8,8)),marker);
-  }
-  Box(new Rect(0,0,size.x,28),C(12,25,37));
-  GUI.Label(new Rect(10,3,size.x-10,24),region+"   /   "+(away?"Overview":current.id)+(full?help:miniHelp));
-  if(full){
-   Cell c=hover??(selected==null?(away?null:current):rooms[selected]);
-   Box(new Rect(0,size.y-65,size.x,65),C(12,25,37));
-   GUI.Label(new Rect(12,size.y-62,size.x-24,60),c==null?returnHelp:c.id+(c.shelter?"   Shelter":c.gate?"   Gate":"")+"    |    "+(c.spawns==""?"No spawn data":c.spawns)+saveHelp);
-  }
  }
 }
